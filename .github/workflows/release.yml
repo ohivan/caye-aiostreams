@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies and verify
+        run: |
+          bun install --frozen-lockfile
+          bun run check
+
+      - name: Verify version and read metadata
+        id: pkg
+        run: |
+          bun -e '
+            import { readFileSync, appendFileSync } from "node:fs";
+            const manifest = JSON.parse(readFileSync("manifest.json", "utf8"));
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            if (manifest.version !== pkg.version) {
+              throw new Error(`Version mismatch: manifest.json=${manifest.version}, package.json=${pkg.version}`);
+            }
+            const expectedTag = `v${manifest.version}`;
+            if (process.env.GITHUB_REF_TYPE === "tag" && process.env.GITHUB_REF_NAME !== expectedTag) {
+              throw new Error(`Tag ${process.env.GITHUB_REF_NAME} does not match manifest.json version ${manifest.version} (expected ${expectedTag})`);
+            }
+            const asset = `${manifest.id}-${manifest.version}.zip`;
+            const out = process.env.GITHUB_OUTPUT;
+            appendFileSync(out, `name=${manifest.name}\n`);
+            appendFileSync(out, `version=${manifest.version}\n`);
+            appendFileSync(out, `tag=${expectedTag}\n`);
+            appendFileSync(out, `asset=${asset}\n`);
+          '
+
+      - name: Build release archive and index
+        id: archive
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          ASSET: ${{ steps.pkg.outputs.asset }}
+        run: |
+          ARCHIVE="${RUNNER_TEMP}/${ASSET}"
+          (cd dist && zip -r "${ARCHIVE}" .)
+          DIGEST=$(sha256sum "${ARCHIVE}" | awk '{print $1}')
+          echo "path=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          DIGEST="${DIGEST}" bun -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const m = JSON.parse(readFileSync("manifest.json", "utf8"));
+            const repo = process.env.REPO;
+            const tag = process.env.TAG;
+            const asset = process.env.ASSET;
+            const digest = process.env.DIGEST;
+            const index = {
+              publisher: m.publisher,
+              releases: [
+                {
+                  pluginId: m.id,
+                  name: m.name,
+                  version: m.version,
+                  url: `https://github.com/${repo}/releases/download/${tag}/${asset}`,
+                  digest,
+                  publisher: m.publisher,
+                  sdk: m.sdk,
+                  notes: m.releaseNotes || "",
+                  description: m.description || "",
+                  tags: Array.isArray(m.tags) ? m.tags : [],
+                  capabilities: ["source"],
+                  ...(m.icon ? { icon: `https://raw.githubusercontent.com/${repo}/main/${m.icon}` } : {}),
+                },
+              ],
+            };
+            writeFileSync(`${process.env.RUNNER_TEMP}/index.json`, JSON.stringify(index, null, 2) + "\n");
+          '
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          ARCHIVE: ${{ steps.archive.outputs.path }}
+          NAME: ${{ steps.pkg.outputs.name }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          NOTES=$(bun -e 'import { readFileSync } from "node:fs"; const m = JSON.parse(readFileSync("manifest.json", "utf8")); process.stdout.write(m.releaseNotes || "");')
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARCHIVE" --clobber
+            gh release edit "$TAG" --title "${NAME} v${VERSION}" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$ARCHIVE" --title "${NAME} v${VERSION}" --notes "$NOTES"
+          fi
+
+      - name: Update index.json on main
+        env:
+          TAG: ${{ steps.pkg.outputs.tag }}
+        run: |
+          git fetch origin main
+          git checkout -B main origin/main
+          cp "${RUNNER_TEMP}/index.json" index.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update index.json for ${TAG} [skip ci]"
+            git push origin main
+          fi
