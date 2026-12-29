@@ -1,0 +1,70 @@
+{
+  "id": "io.github.ohivan.aiostreams",
+  "name": "AIOStreams",
+  "icon": "assets/icon.png",
+  "description": "Streams and downloads movies, shows, and anime from your AIOStreams instance via its Search API with automatic Stremio fallback.",
+  "tags": ["movies", "shows", "anime", "stream"],
+  "publisher": "ohivan",
+  "version": "0.1.0",
+  "license": "MIT",
+  "sdk": "^1.0.0",
+  "backend": "backend.js",
+  "resourceClass": "ordinary",
+  "dataVersion": 1,
+  "permissions": [
+    "http:connection",
+    "http:*",
+    "network.private",
+    "cache",
+    "library.read"
+  ],
+  "providers": [
+    {
+      "id": "io.github.ohivan.aiostreams:acquisition",
+      "name": "AIOStreams",
+      "methods": [
+        "acquisition.find",
+        "acquisition.resolve",
+        "acquisition.stream"
+      ],
+      "smartFilters": ["installment", "text", "best"],
+      "kinds": ["caye:video"],
+      "connectionScopes": ["personal", "server"]
+    }
+  ],
+  "kinds": [],
+  "connectionFields": [
+    {
+      "id": "manifestUrl",
+      "label": "AIOStreams manifest URL",
+      "kind": "url",
+      "required": true,
+      "hint": "Paste your AIOStreams manifest.json URL (for example https://your-host/stremio/<uuid>/<encrypted>/manifest.json). Uses the Search API automatically when available."
+    },
+    {
+      "id": "cachedOnly",
+      "label": "Cached streams only",
+      "kind": "boolean",
+      "required": false,
+      "default": "false",
+      "hint": "Hide uncached debrid streams (cached: false). Leave off to let your AIOStreams filters decide."
+    },
+    {
+      "id": "preferAnimeIds",
+      "label": "Prefer AniList/MAL IDs for anime",
+      "kind": "boolean",
+      "required": false,
+      "default": "true",
+      "hint": "Query season-specific AniList and MAL IDs before TMDB, TVDB, and IMDb so multi-season anime episodes do not collide."
+    },
+    {
+      "id": "retryErrorClip",
+      "label": "Retry proxy error clips",
+      "kind": "boolean",
+      "required": false,
+      "default": "true",
+      "hint": "Retry once automatically when a proxy returns a static error MP4 (such as StremThru's download_failed.mp4) before falling back to another proxy or release."
+    }
+  ],
+  "releaseNotes": "Initial release with AIOStreams Search API support, automatic Stremio fallback, anime season ID resolution, multi-proxy deduplication, and proxy error-clip recovery."
+}

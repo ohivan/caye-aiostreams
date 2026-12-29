@@ -1,0 +1,19 @@
+{
+  "name": "caye-aiostreams",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AIOStreams acquisition plugin for Caye",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "typecheck": "bunx tsc --noEmit",
+    "test": "bun test",
+    "check": "bun run typecheck && bun test && bun run build"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}
