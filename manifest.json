@@ -2,7 +2,7 @@
   "id": "io.github.ohivan.aiostreams",
   "name": "AIOStreams",
   "icon": "assets/icon.png",
-  "description": "Streams and downloads movies, shows, and anime from your AIOStreams instance via its Search API with automatic Stremio fallback.",
+  "description": "Streams and downloads movies, shows, and anime from your AIOStreams instance.",
   "tags": ["movies", "shows", "anime", "stream"],
   "publisher": "ohivan",
   "version": "0.1.0",

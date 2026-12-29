@@ -54,7 +54,23 @@ jobs:
           ASSET: ${{ steps.pkg.outputs.asset }}
         run: |
           ARCHIVE="${RUNNER_TEMP}/${ASSET}"
-          (cd dist && zip -r "${ARCHIVE}" .)
+          ARCHIVE="${ARCHIVE}" python3 -c '
+          import os, zipfile
+          with zipfile.ZipFile(os.environ["ARCHIVE"], "w", zipfile.ZIP_DEFLATED) as zf:
+              entries = []
+              for root, _, files in os.walk("dist"):
+                  for f in files:
+                      full = os.path.join(root, f)
+                      rel = os.path.relpath(full, "dist").replace(os.sep, "/")
+                      entries.append((rel, full))
+              for rel, full in sorted(entries):
+                  zi = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
+                  zi.create_system = 0
+                  zi.external_attr = 0x20
+                  zi.compress_type = zipfile.ZIP_DEFLATED
+                  with open(full, "rb") as fp:
+                      zf.writestr(zi, fp.read())
+          '
           DIGEST=$(sha256sum "${ARCHIVE}" | awk '{print $1}')
           echo "path=${ARCHIVE}" >> "$GITHUB_OUTPUT"
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
