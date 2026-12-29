@@ -1,0 +1,26 @@
+{
+  "publisher": "ohivan",
+  "releases": [
+    {
+      "pluginId": "io.github.ohivan.aiostreams",
+      "name": "AIOStreams",
+      "version": "0.1.0",
+      "url": "https://github.com/ohivan/caye-aiostreams/releases/download/v0.1.0/io.github.ohivan.aiostreams-0.1.0.zip",
+      "digest": "363aa7c5fb9f807a7eca1a2bdedb39c7681c2dd8a846314ad12d156fd701396a",
+      "publisher": "ohivan",
+      "sdk": "^1.0.0",
+      "notes": "Initial release with AIOStreams Search API support, automatic Stremio fallback, anime season ID resolution, multi-proxy deduplication, and proxy error-clip recovery.",
+      "description": "Streams and downloads movies, shows, and anime from your AIOStreams instance via its Search API with automatic Stremio fallback.",
+      "tags": [
+        "movies",
+        "shows",
+        "anime",
+        "stream"
+      ],
+      "capabilities": [
+        "source"
+      ],
+      "icon": "https://raw.githubusercontent.com/ohivan/caye-aiostreams/main/assets/icon.png"
+    }
+  ]
+}
