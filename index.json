@@ -4,12 +4,12 @@
     {
       "pluginId": "io.github.ohivan.aiostreams",
       "name": "AIOStreams",
-      "version": "0.1.0",
-      "url": "https://github.com/ohivan/caye-aiostreams/releases/download/v0.1.0/io.github.ohivan.aiostreams-0.1.0.zip",
-      "digest": "47fa105eb4a496f8d9ff5be854f72899f28c16773eca45197676330edc7ecc61",
+      "version": "0.1.1",
+      "url": "https://github.com/ohivan/caye-aiostreams/releases/download/v0.1.1/io.github.ohivan.aiostreams-0.1.1.zip",
+      "digest": "df4817f5caa5485785601ab1f56c04617a9a8a9cde6b9df3a7cb40bad3b3f9a9",
       "publisher": "ohivan",
       "sdk": "^1.0.0",
-      "notes": "Initial release with AIOStreams Search API support, automatic Stremio fallback, anime season ID resolution, multi-proxy deduplication, and proxy error-clip recovery.",
+      "notes": "Fix mid-playback stream expiration when AIOStreams switches a release to a debrid library item without infoHash, extend release link cache TTL to 4 hours, and add a 24-hour release identity fallback cache.",
       "description": "Streams and downloads movies, shows, and anime from your AIOStreams instance.",
       "tags": [
         "movies",
