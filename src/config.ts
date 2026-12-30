@@ -6,7 +6,7 @@ declare const __PLUGIN_VERSION__: string | undefined;
 export const PLUGIN_VERSION: string =
   typeof __PLUGIN_VERSION__ === "string" && __PLUGIN_VERSION__.length > 0
     ? __PLUGIN_VERSION__
-    : "0.1.0";
+    : "0.1.1";
 
 export const USER_AGENT = `caye-aiostreams/${PLUGIN_VERSION}`;
 

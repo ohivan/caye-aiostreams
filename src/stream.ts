@@ -1,21 +1,30 @@
 import { fetchSearchApi, fetchStremioFallback } from "./aiostreams";
 import { fingerprint, isHttpUrl, redactSecrets, type ParsedConfig } from "./config";
 import { failure, limited } from "./errors";
-import { buildReleasesAndOptions, decodeOptionId } from "./options";
+import {
+  buildReleasesAndOptions,
+  decodeOptionId,
+  isGenericFilename,
+  normalizeFilenameKey,
+  SIZE_TOLERANCE_BYTES,
+} from "./options";
 import type {
   API,
   Context,
   HTTPResponse,
   LookupTarget,
   NormalizedStream,
+  ReleaseIdentity,
   Source,
   StoredRelease,
   StreamCandidate,
 } from "./types";
 
-export const CACHE_TTL_SECONDS = 900;
+export const CACHE_TTL_SECONDS = 4 * 60 * 60;
+export const IDENTITY_CACHE_TTL_SECONDS = 24 * 60 * 60;
 export const SEARCH_UNSUPPORTED_TTL_SECONDS = 30 * 60;
 const MAX_ERROR_CLIP_RETRIES = 2;
+const MAX_CACHED_IDENTITIES = 200;
 
 const TEN_MIB = 10 * 1024 * 1024;
 const FIVE_TWELVE_KIB = 512 * 1024;
@@ -36,8 +45,121 @@ function cacheKeyOf(listKey: string): string {
   return `aiostreams:v2:links:${listKey}`;
 }
 
+function identityCacheKeyOf(listKey: string): string {
+  return `aiostreams:v2:identities:${listKey}`;
+}
+
 function searchUnsupportedKeyOf(apiBase: string): string {
   return `aiostreams:search-unsupported:${fingerprint(apiBase)}`;
+}
+
+function identityFromRelease(release: StoredRelease, key = release.key): ReleaseIdentity {
+  const size = release.expectedSize ?? release.option.size;
+  return {
+    key,
+    filename: release.option.name,
+    ...(size !== undefined ? { size } : {}),
+    ...(release.infoHash ? { infoHash: release.infoHash.toLowerCase() } : {}),
+    ...(release.fileIdx !== undefined ? { fileIdx: release.fileIdx } : {}),
+  };
+}
+
+function mergeIdentity(
+  prev: ReleaseIdentity | undefined,
+  next: ReleaseIdentity,
+): ReleaseIdentity {
+  if (!prev) return next;
+  const sameName = normalizeFilenameKey(prev.filename) === normalizeFilenameKey(next.filename);
+  const sameHash = Boolean(
+    prev.infoHash && next.infoHash && prev.infoHash.toLowerCase() === next.infoHash.toLowerCase(),
+  );
+  if (!sameName && !sameHash) return next;
+
+  const infoHash = next.infoHash ?? prev.infoHash;
+  const fileIdx =
+    next.fileIdx !== undefined
+      ? next.fileIdx
+      : !next.infoHash || next.infoHash.toLowerCase() === prev.infoHash?.toLowerCase()
+        ? prev.fileIdx
+        : undefined;
+  const size = next.size ?? prev.size;
+
+  return {
+    key: next.key,
+    filename: next.filename,
+    ...(size !== undefined ? { size } : {}),
+    ...(infoHash ? { infoHash: infoHash.toLowerCase() } : {}),
+    ...(fileIdx !== undefined ? { fileIdx } : {}),
+  };
+}
+
+async function readIdentityMap(
+  api: API,
+  listKey: string,
+): Promise<Record<string, ReleaseIdentity>> {
+  try {
+    const value = await api.cache.get({ key: identityCacheKeyOf(listKey) });
+    if (value?.kind !== "text") return {};
+    const parsed = JSON.parse(value.text) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as Record<string, ReleaseIdentity>;
+  } catch {
+    return {};
+  }
+}
+
+async function readCachedIdentity(
+  api: API,
+  listKey: string,
+  key: string,
+): Promise<ReleaseIdentity | undefined> {
+  const map = await readIdentityMap(api, listKey);
+  return map[key];
+}
+
+async function rememberIdentities(
+  api: API,
+  listKey: string,
+  releases: StoredRelease[],
+  aliases?: Record<string, StoredRelease>,
+  preservedIdentity?: ReleaseIdentity,
+): Promise<void> {
+  const map = await readIdentityMap(api, listKey);
+
+  if (preservedIdentity) {
+    map[preservedIdentity.key] = mergeIdentity(map[preservedIdentity.key], preservedIdentity);
+  }
+
+  const upsert = (key: string, release: StoredRelease) => {
+    const merged = mergeIdentity(map[key], identityFromRelease(release, key));
+    delete map[key];
+    map[key] = merged;
+  };
+
+  for (const r of releases) {
+    upsert(r.key, r);
+  }
+  if (aliases) {
+    for (const [aliasKey, release] of Object.entries(aliases)) {
+      upsert(aliasKey, release);
+    }
+  }
+
+  const keys = Object.keys(map);
+  if (keys.length > MAX_CACHED_IDENTITIES) {
+    const trimCount = keys.length - MAX_CACHED_IDENTITIES;
+    for (let i = 0; i < trimCount; i++) {
+      delete map[keys[i]];
+    }
+  }
+
+  try {
+    await api.cache.set({
+      key: identityCacheKeyOf(listKey),
+      ttlSeconds: IDENTITY_CACHE_TTL_SECONDS,
+      value: { kind: "text", text: JSON.stringify(map) },
+    });
+  } catch {}
 }
 
 async function isSearchApiUnsupported(api: API, apiBase: string): Promise<boolean> {
@@ -63,10 +185,17 @@ export async function rememberReleases(
   api: API,
   listKey: string,
   releases: StoredRelease[],
+  aliases?: Record<string, StoredRelease>,
+  preservedIdentity?: ReleaseIdentity,
 ): Promise<void> {
   const map: Record<string, StoredRelease> = {};
   for (const r of releases) {
     map[r.key] = r;
+  }
+  if (aliases) {
+    for (const [aliasKey, release] of Object.entries(aliases)) {
+      map[aliasKey] = release;
+    }
   }
 
   try {
@@ -79,6 +208,10 @@ export async function rememberReleases(
     try {
       await api.log(`aiostreams: failed to cache ${releases.length} releases: ${String(err)}`);
     } catch {}
+  }
+
+  if (releases.length > 0 || (aliases && Object.keys(aliases).length > 0)) {
+    await rememberIdentities(api, listKey, releases, aliases, preservedIdentity);
   }
 }
 
@@ -118,6 +251,151 @@ export type RecalledRelease = {
   fromCache: boolean;
 };
 
+function sizesCompatible(a: number | undefined, b: number | undefined): boolean {
+  return a === undefined || b === undefined || Math.abs(a - b) <= SIZE_TOLERANCE_BYTES;
+}
+
+function hashesCompatible(
+  hashA: string | undefined,
+  fileIdxA: number | undefined,
+  hashB: string | undefined,
+  fileIdxB: number | undefined,
+): boolean {
+  if (!hashA || !hashB) return true;
+  if (hashA !== hashB) return false;
+  return fileIdxA === undefined || fileIdxB === undefined || fileIdxA === fileIdxB;
+}
+
+function findByInfoHash(
+  releases: StoredRelease[],
+  identity: ReleaseIdentity,
+): StoredRelease | undefined {
+  if (!identity.infoHash) return undefined;
+  const targetHash = identity.infoHash.toLowerCase();
+  const matches = releases.filter(
+    (r) =>
+      r.infoHash?.toLowerCase() === targetHash &&
+      (identity.fileIdx === undefined ||
+        r.fileIdx === undefined ||
+        r.fileIdx === identity.fileIdx),
+  );
+  if (matches.length === 0) return undefined;
+  if (matches.length === 1) return matches[0];
+
+  const exactIdx =
+    identity.fileIdx !== undefined
+      ? matches.filter((r) => r.fileIdx === identity.fileIdx)
+      : matches;
+  const pool = exactIdx.length > 0 ? exactIdx : matches;
+  const targetName = normalizeFilenameKey(identity.filename);
+  return (
+    pool.find(
+      (r) =>
+        normalizeFilenameKey(r.option.name) === targetName &&
+        sizesCompatible(identity.size, r.expectedSize),
+    ) ?? pool[0]
+  );
+}
+
+function findByFilenameAndSize(
+  releases: StoredRelease[],
+  identity: ReleaseIdentity,
+): StoredRelease | undefined {
+  const targetName = normalizeFilenameKey(identity.filename);
+  if (isGenericFilename(targetName)) return undefined;
+
+  const matches = releases.filter((r) => {
+    if (normalizeFilenameKey(r.option.name) !== targetName) return false;
+    if (
+      !hashesCompatible(
+        identity.infoHash?.toLowerCase(),
+        identity.fileIdx,
+        r.infoHash?.toLowerCase(),
+        r.fileIdx,
+      )
+    ) {
+      return false;
+    }
+    return sizesCompatible(identity.size, r.expectedSize);
+  });
+
+  if (matches.length === 0) return undefined;
+  if (matches.length === 1) return matches[0];
+
+  if (identity.size !== undefined) {
+    let best = matches[0];
+    let bestDelta =
+      best.expectedSize !== undefined
+        ? Math.abs(best.expectedSize - identity.size)
+        : Number.POSITIVE_INFINITY;
+    for (let i = 1; i < matches.length; i++) {
+      const candidate = matches[i];
+      const delta =
+        candidate.expectedSize !== undefined
+          ? Math.abs(candidate.expectedSize - identity.size)
+          : Number.POSITIVE_INFINITY;
+      if (delta < bestDelta) {
+        best = candidate;
+        bestDelta = delta;
+      }
+    }
+    return best;
+  }
+
+  return matches[0];
+}
+
+function findByLegacyKey(
+  releases: StoredRelease[],
+  decodedKey: string,
+): StoredRelease | undefined {
+  // Pre-upgrade keys were hashed from ih:<infoHash>:<fileIdx|x>
+  for (const r of releases) {
+    if (!r.infoHash) continue;
+    const hash = r.infoHash.toLowerCase();
+    if (fingerprint(`ih:${hash}:${r.fileIdx ?? "x"}`) === decodedKey) return r;
+    if (r.fileIdx !== undefined && fingerprint(`ih:${hash}:x`) === decodedKey) return r;
+  }
+
+  // Fallback for releases whose size was omitted initially (fn:<normName>:x) and populated on refresh
+  const nameMatches = releases.filter((r) => {
+    const normName = normalizeFilenameKey(r.option.name);
+    if (isGenericFilename(normName)) return false;
+    return fingerprint(`fn:${normName}:x`) === decodedKey;
+  });
+  if (nameMatches.length === 1) return nameMatches[0];
+  return undefined;
+}
+
+export function findMatchingRelease(
+  releases: StoredRelease[],
+  decodedKey: string,
+  knownIdentity?: ReleaseIdentity,
+): StoredRelease | undefined {
+  const exact = releases.find((r) => r.key === decodedKey);
+  if (exact) {
+    if (
+      knownIdentity?.infoHash &&
+      exact.infoHash &&
+      exact.infoHash.toLowerCase() !== knownIdentity.infoHash.toLowerCase()
+    ) {
+      const byHash = findByInfoHash(releases, knownIdentity);
+      if (byHash) return byHash;
+    }
+    return exact;
+  }
+
+  if (knownIdentity) {
+    const byHash = findByInfoHash(releases, knownIdentity);
+    if (byHash) return byHash;
+
+    const byNameAndSize = findByFilenameAndSize(releases, knownIdentity);
+    if (byNameAndSize) return byNameAndSize;
+  }
+
+  return findByLegacyKey(releases, decodedKey);
+}
+
 export async function recallRelease(
   api: API,
   config: ParsedConfig,
@@ -135,10 +413,17 @@ export async function recallRelease(
   };
   const listKey = listKeyOf(config, target);
 
-  if (!opts?.forceRefresh) {
-    const cached = await readCachedRelease(api, listKey, decoded.key);
-    if (cached) return { release: cached, fromCache: true };
+  const cachedRelease = await readCachedRelease(api, listKey, decoded.key);
+  if (!opts?.forceRefresh && cachedRelease) {
+    return { release: cachedRelease, fromCache: true };
   }
+
+  // Retain previously known release identity (from links cache or longer-lived identity cache)
+  // before overwriting the links cache on refresh.
+  const cachedIdentity = await readCachedIdentity(api, listKey, decoded.key);
+  const knownIdentity = cachedRelease
+    ? mergeIdentity(cachedIdentity, identityFromRelease(cachedRelease, decoded.key))
+    : cachedIdentity;
 
   // Cache expired, invalidated, or fresh worker: re-query AIOStreams for the encoded target
   const { streams } = await fetchTargetStreams(api, config, target);
@@ -148,9 +433,10 @@ export async function recallRelease(
     cachedOnly: config.cachedOnly,
     bestOnly: false,
   });
-  // Always overwrite cache on refresh (even with an empty map) so stale URLs are not reused
-  await rememberReleases(api, listKey, releases);
-  const found = releases.find((r) => r.key === decoded.key);
+  const found = findMatchingRelease(releases, decoded.key, knownIdentity);
+  const aliases = found && found.key !== decoded.key ? { [decoded.key]: found } : undefined;
+  // Always overwrite links cache on refresh (even with an empty map) so stale URLs are not reused
+  await rememberReleases(api, listKey, releases, aliases, knownIdentity);
   return found ? { release: found, fromCache: false } : undefined;
 }
 

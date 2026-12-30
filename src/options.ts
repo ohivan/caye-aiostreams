@@ -17,9 +17,9 @@ const DEFAULT_TRACKERS = [
   "http://nyaa.tracker.wf:7777/announce",
 ];
 
+export const SIZE_TOLERANCE_BYTES = 1024;
+
 type ReleaseGroup = ReleaseMeta & {
-  dedupKey: string;
-  key: string;
   primary: NormalizedStream;
   candidates: StreamCandidate[];
   candidateUrls: Set<string>;
@@ -56,6 +56,10 @@ export function buildMagnet(infoHash: string, name?: string, extraSources?: stri
 
 export function normalizeFilenameKey(filename: string): string {
   return filename.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+export function isGenericFilename(normName: string): boolean {
+  return !normName || normName === "stream";
 }
 
 export function encodeOptionId(
@@ -203,6 +207,25 @@ function dedupKeyFor(stream: NormalizedStream): string {
   return `fn:${normName}:${sizePart}`;
 }
 
+function hasGenericStreamFilename(stream: Pick<NormalizedStream, "filename" | "syntheticFilename">): boolean {
+  return stream.syntheticFilename === true || isGenericFilename(normalizeFilenameKey(stream.filename));
+}
+
+function releaseKeyFor(
+  g: Pick<ReleaseGroup, "primary" | "size" | "infoHash" | "fileIdx">,
+): string {
+  const normName = normalizeFilenameKey(g.primary.filename);
+  if (!hasGenericStreamFilename(g.primary)) {
+    const sizePart = g.size !== undefined ? String(g.size) : "x";
+    return `fn:${normName}:${sizePart}`;
+  }
+  if (g.infoHash) {
+    return `ih:${g.infoHash.toLowerCase()}:${g.fileIdx ?? "x"}`;
+  }
+  const sizePart = g.size !== undefined ? String(g.size) : "x";
+  return `fn:${normName}:${sizePart}`;
+}
+
 export function buildReleasesAndOptions(params: {
   streams: NormalizedStream[];
   target: Pick<LookupTarget, "type" | "id">;
@@ -214,7 +237,26 @@ export function buildReleasesAndOptions(params: {
 
   const groups: ReleaseGroup[] = [];
   const byDedupKey = new Map<string, ReleaseGroup>();
+  const byInfoHashOnly = new Map<string, ReleaseGroup[]>();
   const byFilenameOnly = new Map<string, ReleaseGroup[]>();
+
+  const indexInfoHash = (infoHash: string, group: ReleaseGroup) => {
+    const key = infoHash.toLowerCase();
+    const list = byInfoHashOnly.get(key) ?? [];
+    if (!list.includes(group)) {
+      list.push(group);
+      byInfoHashOnly.set(key, list);
+    }
+  };
+
+  const indexFilename = (normName: string, group: ReleaseGroup) => {
+    if (isGenericFilename(normName)) return;
+    const list = byFilenameOnly.get(normName) ?? [];
+    if (!list.includes(group)) {
+      list.push(group);
+      byFilenameOnly.set(normName, list);
+    }
+  };
 
   for (const stream of streams) {
     if (cachedOnly && stream.cached === false) continue;
@@ -222,9 +264,33 @@ export function buildReleasesAndOptions(params: {
     const dKey = dedupKeyFor(stream);
     let existing = byDedupKey.get(dKey);
 
+    // Secondary match by infoHash when one side omits fileIdx
+    if (!existing && stream.infoHash) {
+      const hashBucket = byInfoHashOnly.get(stream.infoHash.toLowerCase());
+      if (hashBucket) {
+        const incomingGeneric = hasGenericStreamFilename(stream);
+        const incomingNorm = normalizeFilenameKey(stream.filename);
+        existing = hashBucket.find((g) => {
+          const idxCompatible =
+            g.fileIdx === undefined ||
+            stream.fileIdx === undefined ||
+            g.fileIdx === stream.fileIdx;
+          const sizeCompatible =
+            g.size === undefined ||
+            stream.size === undefined ||
+            Math.abs(g.size - stream.size) <= SIZE_TOLERANCE_BYTES;
+          const nameCompatible =
+            incomingGeneric ||
+            hasGenericStreamFilename(g.primary) ||
+            normalizeFilenameKey(g.primary.filename) === incomingNorm;
+          return idxCompatible && sizeCompatible && nameCompatible;
+        });
+      }
+    }
+
     // Secondary match: same normalized filename when sizes match within 1 KiB (or one side omits size)
     // and infoHashes do not conflict (handles one addon omitting infoHash while another includes it).
-    if (!existing) {
+    if (!existing && !hasGenericStreamFilename(stream)) {
       const bucket = byFilenameOnly.get(normalizeFilenameKey(stream.filename));
       if (bucket) {
         existing = bucket.find((g) => {
@@ -238,7 +304,7 @@ export function buildReleasesAndOptions(params: {
           const sizeCompatible =
             g.size === undefined ||
             stream.size === undefined ||
-            Math.abs(g.size - stream.size) <= 1024;
+            Math.abs(g.size - stream.size) <= SIZE_TOLERANCE_BYTES;
           return hashCompatible && sizeCompatible;
         });
       }
@@ -253,6 +319,16 @@ export function buildReleasesAndOptions(params: {
           addon: stream.addon,
           isHls: stream.isHls,
         });
+      }
+      if (hasGenericStreamFilename(existing.primary) && !hasGenericStreamFilename(stream)) {
+        existing.primary = {
+          ...existing.primary,
+          filename: stream.filename,
+          fileDisplayName: stream.fileDisplayName || stream.filename,
+          syntheticFilename: undefined,
+          ...(stream.sources && !existing.primary.sources ? { sources: stream.sources } : {}),
+        };
+        indexFilename(normalizeFilenameKey(stream.filename), existing);
       }
       if (existing.size === undefined && stream.size !== undefined) existing.size = stream.size;
       if (existing.seeders === undefined && stream.seeders !== undefined) existing.seeders = stream.seeders;
@@ -279,6 +355,16 @@ export function buildReleasesAndOptions(params: {
         existing.infoHash = stream.infoHash;
         existing.fileIdx = stream.fileIdx;
         byDedupKey.set(`ih:${stream.infoHash.toLowerCase()}:${stream.fileIdx ?? "x"}`, existing);
+        indexInfoHash(stream.infoHash, existing);
+      } else if (
+        existing.infoHash &&
+        stream.infoHash &&
+        existing.infoHash === stream.infoHash &&
+        existing.fileIdx === undefined &&
+        stream.fileIdx !== undefined
+      ) {
+        existing.fileIdx = stream.fileIdx;
+        byDedupKey.set(`ih:${stream.infoHash.toLowerCase()}:${stream.fileIdx}`, existing);
       }
       continue;
     }
@@ -296,8 +382,6 @@ export function buildReleasesAndOptions(params: {
     }
 
     const group: ReleaseGroup = {
-      dedupKey: dKey,
-      key: fingerprint(dKey),
       primary: stream,
       candidates,
       candidateUrls,
@@ -318,11 +402,12 @@ export function buildReleasesAndOptions(params: {
 
     groups.push(group);
     byDedupKey.set(dKey, group);
-
-    const normName = normalizeFilenameKey(stream.filename);
-    const list = byFilenameOnly.get(normName) ?? [];
-    list.push(group);
-    byFilenameOnly.set(normName, list);
+    if (stream.infoHash) {
+      indexInfoHash(stream.infoHash, group);
+    }
+    if (!hasGenericStreamFilename(stream)) {
+      indexFilename(normalizeFilenameKey(stream.filename), group);
+    }
   }
 
   const keyCounts = new Map<string, number>();
@@ -333,9 +418,10 @@ export function buildReleasesAndOptions(params: {
     if (bestOnly && !g.best) continue;
 
     const kind: "direct" | "torrent" = g.candidates.length > 0 ? "direct" : "torrent";
-    const count = keyCounts.get(g.key) ?? 0;
-    keyCounts.set(g.key, count + 1);
-    const uniqueKey = count === 0 ? g.key : `${g.key}.${count}`;
+    const baseKey = fingerprint(releaseKeyFor(g));
+    const count = keyCounts.get(baseKey) ?? 0;
+    keyCounts.set(baseKey, count + 1);
+    const uniqueKey = count === 0 ? baseKey : `${baseKey}.${count}`;
     const optionId = encodeOptionId(kind, uniqueKey, target);
     const option = buildDownloadOption(optionId, uniqueKey, kind, g, itemId);
 
@@ -343,6 +429,7 @@ export function buildReleasesAndOptions(params: {
       key: uniqueKey,
       option,
       candidates: g.candidates,
+      infoHash: g.infoHash,
       fileIdx: g.fileIdx,
       expectedSize: g.size,
     });

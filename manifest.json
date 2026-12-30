@@ -5,7 +5,7 @@
   "description": "Streams and downloads movies, shows, and anime from your AIOStreams instance.",
   "tags": ["movies", "shows", "anime", "stream"],
   "publisher": "ohivan",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "sdk": "^1.0.0",
   "backend": "backend.js",
@@ -66,5 +66,5 @@
       "hint": "Retry once automatically when a proxy returns a static error MP4 (such as StremThru's download_failed.mp4) before falling back to another proxy or release."
     }
   ],
-  "releaseNotes": "Initial release with AIOStreams Search API support, automatic Stremio fallback, anime season ID resolution, multi-proxy deduplication, and proxy error-clip recovery."
+  "releaseNotes": "Fix mid-playback stream expiration when AIOStreams switches a release to a debrid library item without infoHash, extend release link cache TTL to 4 hours, and add a 24-hour release identity fallback cache."
 }

@@ -329,4 +329,158 @@ describe("Search API mapping, deduplication, and Stremio fallback", () => {
       "https://media.example.com/aiostreams/api/v1/search?type=movie&id=tt0050976",
     ]);
   });
+
+  test("produces the same release key regardless of infoHash presence, library flag, or stream merge order", () => {
+    const fname = "[SubsPlease] Black Clover - 171 (1080p) [9A8B7C6D].mkv";
+    const hash = "abcdef1234567890abcdef1234567890abcdef12";
+    const target = { type: "anime" as const, id: "anilist:195604:6" };
+
+    const withHash = mapSearchApiResult(releaseApi, {
+      url: "https://meteor.example.com/playback/torrent",
+      filename: fname,
+      size: 1_450_000_000,
+      cached: true,
+      library: false,
+      addon: "Meteor",
+      infoHash: hash,
+      fileIdx: 0,
+    })!;
+    const withoutHash = mapSearchApiResult(releaseApi, {
+      url: "https://meteor.example.com/playback/library",
+      filename: fname,
+      size: 1_450_000_000,
+      cached: true,
+      library: true,
+      addon: "Meteor",
+      infoHash: null,
+      fileIdx: null,
+    })!;
+    const withoutFileIdxOrSize = mapSearchApiResult(releaseApi, {
+      url: "https://cometorz.example.com/playback/alt",
+      filename: fname,
+      cached: true,
+      addon: "ComeTorz",
+      infoHash: hash,
+    })!;
+
+    const onlyWithHash = buildReleasesAndOptions({
+      streams: [withHash],
+      target,
+      cachedOnly: false,
+      bestOnly: false,
+    });
+    const onlyWithoutHash = buildReleasesAndOptions({
+      streams: [withoutHash],
+      target,
+      cachedOnly: false,
+      bestOnly: false,
+    });
+    const mergedHashFirst = buildReleasesAndOptions({
+      streams: [withHash, withoutHash, withoutFileIdxOrSize],
+      target,
+      cachedOnly: false,
+      bestOnly: false,
+    });
+    const mergedLibraryFirst = buildReleasesAndOptions({
+      streams: [withoutHash, withoutFileIdxOrSize, withHash],
+      target,
+      cachedOnly: false,
+      bestOnly: false,
+    });
+
+    expect(onlyWithHash.releases[0].key).toBe(onlyWithoutHash.releases[0].key);
+    expect(onlyWithHash.options[0].id).toBe(onlyWithoutHash.options[0].id);
+    expect(mergedHashFirst.releases).toHaveLength(1);
+    expect(mergedLibraryFirst.releases).toHaveLength(1);
+    expect(mergedHashFirst.releases[0].key).toBe(mergedLibraryFirst.releases[0].key);
+    expect(mergedHashFirst.options[0].id).toBe(onlyWithHash.options[0].id);
+    expect(mergedLibraryFirst.releases[0].infoHash).toBe(hash);
+    expect(mergedLibraryFirst.releases[0].fileIdx).toBe(0);
+    expect(mergedLibraryFirst.releases[0].expectedSize).toBe(1_450_000_000);
+  });
+
+  test("produces the same release key between Search API (with infoHash) and Stremio fallback (without infoHash)", () => {
+    const fname = "[SubsPlease] Black Clover - 171 (1080p) [F00BA123].mkv";
+    const target = { type: "anime" as const, id: "anilist:195604:6" };
+
+    const fromSearch = mapSearchApiResult(releaseApi, {
+      url: "https://meteor.example.com/playback/1",
+      filename: fname,
+      size: 1_524_713_390,
+      cached: true,
+      infoHash: "0123456789abcdef0123456789abcdef01234567",
+      fileIdx: 0,
+    })!;
+    const fromStremio = mapStremioStream(releaseApi, {
+      name: "TorBox | 1080p",
+      url: "https://stremthru.example.com/stream/xyz",
+      behaviorHints: {
+        filename: fname,
+        videoSize: 1_524_713_390,
+      },
+    })!;
+
+    const searchBuilt = buildReleasesAndOptions({
+      streams: [fromSearch],
+      target,
+      cachedOnly: false,
+      bestOnly: false,
+    });
+    const stremioBuilt = buildReleasesAndOptions({
+      streams: [fromStremio],
+      target,
+      cachedOnly: false,
+      bestOnly: false,
+    });
+
+    expect(searchBuilt.releases[0].key).toBe(stremioBuilt.releases[0].key);
+    expect(searchBuilt.options[0].id).toBe(stremioBuilt.options[0].id);
+  });
+
+  test("keys unnamed torrents by infoHash and upgrades synthetic filenames when merged", () => {
+    const target = { type: "movie" as const, id: "tt0050976" };
+    const unnamedA = mapSearchApiResult(releaseApi, {
+      infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      fileIdx: 0,
+      addon: "Meteor",
+    })!;
+    const unnamedB = mapSearchApiResult(releaseApi, {
+      infoHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      fileIdx: 0,
+      addon: "Meteor",
+    })!;
+
+    const unnamedBuilt = buildReleasesAndOptions({
+      streams: [unnamedA, unnamedB],
+      target,
+      cachedOnly: false,
+      bestOnly: false,
+    });
+    expect(unnamedBuilt.releases).toHaveLength(2);
+    expect(unnamedBuilt.releases[0].key).not.toBe(unnamedBuilt.releases[1].key);
+
+    const namedA = mapSearchApiResult(releaseApi, {
+      url: "https://proxy.example.com/a",
+      infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      fileIdx: 0,
+      filename: "The.Seventh.Seal.1957.1080p.BluRay.mkv",
+      size: 8_500_000_000,
+    })!;
+    const mergedUnnamedFirst = buildReleasesAndOptions({
+      streams: [unnamedA, namedA],
+      target,
+      cachedOnly: false,
+      bestOnly: false,
+    });
+    const mergedNamedFirst = buildReleasesAndOptions({
+      streams: [namedA, unnamedA],
+      target,
+      cachedOnly: false,
+      bestOnly: false,
+    });
+
+    expect(mergedUnnamedFirst.releases).toHaveLength(1);
+    expect(mergedUnnamedFirst.options[0].name).toBe("The.Seventh.Seal.1957.1080p.BluRay.mkv");
+    expect(mergedUnnamedFirst.releases[0].key).toBe(mergedNamedFirst.releases[0].key);
+  });
 });

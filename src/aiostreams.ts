@@ -133,8 +133,16 @@ export function mapSearchApiResult(
 
   const rawFilename = typeof result.filename === "string" ? result.filename.trim() : "";
   const rawFolder = typeof result.folderName === "string" ? result.folderName.trim() : "";
+  const hasExplicitName = Boolean(rawFilename || rawFolder);
   const filename = rawFilename || rawFolder || buildFallbackName(result);
   const fileDisplayName = rawFilename || rawFolder || filename;
+  const hasParsedName = Boolean(
+    result.parsedFile?.title ||
+      result.parsedFile?.resolution ||
+      result.parsedFile?.quality ||
+      result.parsedFile?.releaseGroup,
+  );
+  const syntheticFilename = !hasExplicitName && !hasParsedName;
 
   const pf = result.parsedFile;
   let group = sanitizeReleaseGroup(pf?.releaseGroup);
@@ -214,6 +222,7 @@ export function mapSearchApiResult(
     ...base,
     filename,
     fileDisplayName,
+    ...(syntheticFilename ? { syntheticFilename: true } : {}),
     group,
     resolution,
     source,

@@ -289,6 +289,7 @@ export type NormalizedStream = ReleaseMeta & {
   fileIdx?: number;
   filename: string;
   fileDisplayName: string;
+  syntheticFilename?: boolean;
   size?: number;
   seeders?: number;
   cached?: boolean;
@@ -310,6 +311,15 @@ export type StoredRelease = {
   key: string;
   option: DownloadOption;
   candidates: StreamCandidate[];
+  infoHash?: string;
   fileIdx?: number;
   expectedSize?: number;
+};
+
+export type ReleaseIdentity = {
+  key: string;
+  filename: string;
+  size?: number;
+  infoHash?: string;
+  fileIdx?: number;
 };

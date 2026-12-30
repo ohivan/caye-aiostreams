@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { createHandlers } from "../src/backend";
-import { parseConfig } from "../src/config";
-import { CACHE_TTL_SECONDS, checkStreamHandle, openReleaseStream } from "../src/stream";
+import { fingerprint, parseConfig } from "../src/config";
+import { encodeOptionId } from "../src/options";
+import {
+  CACHE_TTL_SECONDS,
+  checkStreamHandle,
+  IDENTITY_CACHE_TTL_SECONDS,
+  listKeyOf,
+  openReleaseStream,
+  rememberReleases,
+} from "../src/stream";
 import type { StoredRelease } from "../src/types";
 import { makeMockApi, mockEncoding } from "./helpers";
 
@@ -539,6 +547,496 @@ describe("stream error-clip recovery, proxy fallback, and Search API -> Stremio 
       expect.unreachable("should throw needs-auth");
     } catch (err) {
       expect((err as { code?: string }).code).toBe("needs-auth");
+    }
+  });
+
+  test("recalls stream and resolve after cache expiry when TorBox library strips infoHash", async () => {
+    const realNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+    try {
+      expect(CACHE_TTL_SECONDS).toBeGreaterThanOrEqual(4 * 60 * 60);
+      expect(IDENTITY_CACHE_TTL_SECONDS).toBeGreaterThan(CACHE_TTL_SECONDS);
+
+      let searchCount = 0;
+      const filename = "[SubsPlease] Black Clover - 171 (1080p) [9A8B7C6D].mkv";
+      const infoHash = "abcdef1234567890abcdef1234567890abcdef12";
+
+      const { api } = makeMockApi({
+        async http(input) {
+          if (input.url.includes("/api/v1/search")) {
+            searchCount++;
+            const isLibraryNow = searchCount > 1;
+            return {
+              status: 200,
+              body: JSON.stringify({
+                success: true,
+                data: {
+                  results: [
+                    {
+                      url: isLibraryNow
+                        ? "https://meteor.example.com/library-v2"
+                        : "https://meteor.example.com/torrent-v1",
+                      filename,
+                      size: 1_450_000_000,
+                      cached: true,
+                      library: isLibraryNow,
+                      infoHash: isLibraryNow ? null : infoHash,
+                      fileIdx: isLibraryNow ? null : 0,
+                      addon: "Meteor",
+                    },
+                  ],
+                },
+              }),
+            };
+          }
+          if (input.mode === "handle") {
+            return {
+              status: 200,
+              url: input.url,
+              handle: {
+                url: input.url,
+                mediaType: "video/x-matroska",
+                size: 1_450_000_000,
+                expiresAt: "2026-12-30T00:00:00Z",
+              },
+            };
+          }
+          return { status: 404, body: "" };
+        },
+      });
+
+      const handlers = createHandlers(api);
+      const ctx = { config: { manifestUrl: MANIFEST_URL }, deadline: "2026-12-30T00:00:00Z" };
+
+      const page = await handlers.find(ctx, { text: "anilist:195604:6" });
+      expect(page.items).toHaveLength(1);
+      const optionId = page.items[0].id;
+
+      // Mid-episode (20 minutes in): still hits links cache without re-querying AIOStreams
+      now += 20 * 60 * 1000;
+      const midStream = await handlers.stream(ctx, { optionId });
+      expect(midStream.handle?.url).toBe("https://meteor.example.com/torrent-v1");
+      expect(searchCount).toBe(1);
+
+      // After CACHE_TTL_SECONDS: re-queries AIOStreams, which now returns library: true / infoHash: null
+      now += (CACHE_TTL_SECONDS + 1) * 1000;
+      const resolved = await handlers.resolve(ctx, { optionId });
+      expect(resolved.uri).toBe("https://meteor.example.com/library-v2");
+      expect(searchCount).toBe(2);
+
+      const refreshedStream = await handlers.stream(ctx, { optionId });
+      expect(refreshedStream.handle?.url).toBe("https://meteor.example.com/library-v2");
+      expect(searchCount).toBe(2);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  test("recalls stream on forceRefresh when cached proxy URL fails and AIOStreams switches infoHash -> library: true", async () => {
+    let searchCount = 0;
+    const filename = "[SubsPlease] Black Clover - 171 (1080p) [9A8B7C6D].mkv";
+
+    const { api, calls } = makeMockApi({
+      async http(input) {
+        if (input.url.includes("/api/v1/search")) {
+          searchCount++;
+          const isLibraryNow = searchCount > 1;
+          return {
+            status: 200,
+            body: JSON.stringify({
+              success: true,
+              data: {
+                results: [
+                  {
+                    url: isLibraryNow
+                      ? "https://meteor.example.com/library-fresh"
+                      : "https://meteor.example.com/torrent-expired",
+                    filename,
+                    size: 1_450_000_000,
+                    cached: true,
+                    library: isLibraryNow,
+                    infoHash: isLibraryNow
+                      ? null
+                      : "abcdef1234567890abcdef1234567890abcdef12",
+                    fileIdx: isLibraryNow ? null : 0,
+                    addon: "Meteor",
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (input.url === "https://meteor.example.com/torrent-expired") {
+          return { status: 410, body: "Gone" };
+        }
+        if (input.url === "https://meteor.example.com/library-fresh") {
+          return {
+            status: 200,
+            url: "https://cdn.torbox.app/dl/fresh.mkv",
+            handle: {
+              mediaType: "video/x-matroska",
+              size: 1_450_000_000,
+              expiresAt: "2026-12-30T00:00:00Z",
+            },
+          };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+
+    const handlers = createHandlers(api);
+    const ctx = { config: { manifestUrl: MANIFEST_URL }, deadline: "2026-12-30T00:00:00Z" };
+
+    const page = await handlers.find(ctx, { text: "anilist:195604:6" });
+    const optionId = page.items[0].id;
+
+    const source = await handlers.stream(ctx, { optionId });
+    expect(searchCount).toBe(2);
+    expect(source.handle?.size).toBe(1_450_000_000);
+    expect(calls.filter((c) => c.mode === "handle").map((c) => c.url)).toEqual([
+      "https://meteor.example.com/torrent-expired",
+      "https://meteor.example.com/library-fresh",
+    ]);
+
+    // Subsequent refresh uses updated cache entry without re-querying
+    const nextSource = await handlers.stream(ctx, { optionId });
+    expect(searchCount).toBe(2);
+    expect(nextSource.handle?.size).toBe(1_450_000_000);
+  });
+
+  test("recalls release in the reverse transition (initially infoHash: null, later infoHash populated)", async () => {
+    const realNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+    try {
+      let searchCount = 0;
+      const filename = "[SubsPlease] Black Clover - 171 (1080p) [9A8B7C6D].mkv";
+
+      const { api } = makeMockApi({
+        async http(input) {
+          if (input.url.includes("/api/v1/search")) {
+            searchCount++;
+            const hasHashNow = searchCount > 1;
+            return {
+              status: 200,
+              body: JSON.stringify({
+                success: true,
+                data: {
+                  results: [
+                    {
+                      url: hasHashNow
+                        ? "https://meteor.example.com/torrent-v2"
+                        : "https://meteor.example.com/library-v1",
+                      filename,
+                      size: 1_450_000_000,
+                      cached: true,
+                      library: !hasHashNow,
+                      infoHash: hasHashNow
+                        ? "abcdef1234567890abcdef1234567890abcdef12"
+                        : null,
+                      fileIdx: hasHashNow ? 0 : null,
+                      addon: "Meteor",
+                    },
+                  ],
+                },
+              }),
+            };
+          }
+          if (input.mode === "handle") {
+            return {
+              status: 200,
+              url: input.url,
+              handle: {
+                url: input.url,
+                mediaType: "video/x-matroska",
+                size: 1_450_000_000,
+                expiresAt: "2026-12-30T00:00:00Z",
+              },
+            };
+          }
+          return { status: 404, body: "" };
+        },
+      });
+
+      const handlers = createHandlers(api);
+      const ctx = { config: { manifestUrl: MANIFEST_URL }, deadline: "2026-12-30T00:00:00Z" };
+
+      const page = await handlers.find(ctx, { text: "anilist:195604:6" });
+      const optionId = page.items[0].id;
+
+      now += (CACHE_TTL_SECONDS + 1) * 1000;
+      const resolved = await handlers.resolve(ctx, { optionId });
+      expect(resolved.uri).toBe("https://meteor.example.com/torrent-v2");
+
+      const source = await handlers.stream(ctx, { optionId });
+      expect(source.handle?.url).toBe("https://meteor.example.com/torrent-v2");
+      expect(searchCount).toBe(2);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  test("falls back to longer-lived identity cache when primary key shifts (e.g. size drifts within 1 KiB) and aliases subsequent lookups", async () => {
+    const realNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+    try {
+      let searchCount = 0;
+      const filename = "[SubsPlease] Black Clover - 171 (1080p) [9A8B7C6D].mkv";
+
+      const { api } = makeMockApi({
+        async http(input) {
+          if (input.url.includes("/api/v1/search")) {
+            searchCount++;
+            return {
+              status: 200,
+              body: JSON.stringify({
+                success: true,
+                data: {
+                  results:
+                    searchCount === 1
+                      ? [
+                          {
+                            url: "https://meteor.example.com/v1",
+                            filename,
+                            size: 1_450_000_000,
+                            cached: true,
+                            infoHash: "abcdef1234567890abcdef1234567890abcdef12",
+                            fileIdx: 0,
+                          },
+                        ]
+                      : [
+                          {
+                            url: "https://meteor.example.com/unrelated",
+                            filename,
+                            size: 1_460_000_000,
+                            cached: true,
+                            infoHash: null,
+                          },
+                          {
+                            url: "https://meteor.example.com/v2-drifted-size",
+                            filename,
+                            size: 1_450_000_512,
+                            cached: true,
+                            library: true,
+                            infoHash: null,
+                          },
+                        ],
+                },
+              }),
+            };
+          }
+          if (input.mode === "handle") {
+            return {
+              status: 200,
+              url: input.url,
+              handle: {
+                url: input.url,
+                mediaType: "video/x-matroska",
+                size: 1_450_000_512,
+                expiresAt: "2026-12-30T00:00:00Z",
+              },
+            };
+          }
+          return { status: 404, body: "" };
+        },
+      });
+
+      const handlers = createHandlers(api);
+      const ctx = { config: { manifestUrl: MANIFEST_URL }, deadline: "2026-12-30T00:00:00Z" };
+
+      const page = await handlers.find(ctx, { text: "anilist:195604:6" });
+      const optionId = page.items[0].id;
+
+      // Expire links cache while 24h identity cache remains valid
+      now += (CACHE_TTL_SECONDS + 1) * 1000;
+      const source = await handlers.stream(ctx, { optionId });
+      expect(searchCount).toBe(2);
+      expect(source.handle?.url).toBe("https://meteor.example.com/v2-drifted-size");
+
+      // Alias was written to links cache, so next handle refresh hits cache directly
+      const followUp = await handlers.stream(ctx, { optionId });
+      expect(searchCount).toBe(2);
+      expect(followUp.handle?.url).toBe("https://meteor.example.com/v2-drifted-size");
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  test("preserves backwards compatibility with legacy ih:<infoHash>:<fileIdx> optionIds on cold cache and forceRefresh", async () => {
+    const filename = "[SubsPlease] Black Clover - 171 (1080p) [9A8B7C6D].mkv";
+    const infoHash = "abcdef1234567890abcdef1234567890abcdef12";
+    const target = { type: "anime" as const, id: "anilist:195604:6" };
+    const legacyKey = fingerprint(`ih:${infoHash}:0`);
+    const legacyOptionId = encodeOptionId("direct", legacyKey, target);
+
+    // 1. Cold cache: legacy optionId still recalls when AIOStreams returns that infoHash
+    const { api: coldApi } = makeMockApi({
+      async http(input) {
+        if (input.url.includes("/api/v1/search")) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              success: true,
+              data: {
+                results: [
+                  {
+                    url: "https://meteor.example.com/from-legacy",
+                    filename,
+                    size: 1_450_000_000,
+                    cached: true,
+                    infoHash,
+                    fileIdx: 0,
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (input.mode === "handle") {
+          return {
+            status: 200,
+            url: input.url,
+            handle: {
+              url: input.url,
+              mediaType: "video/x-matroska",
+              size: 1_450_000_000,
+              expiresAt: "2026-12-30T00:00:00Z",
+            },
+          };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const coldHandlers = createHandlers(coldApi);
+    const ctx = { config: { manifestUrl: MANIFEST_URL }, deadline: "2026-12-30T00:00:00Z" };
+
+    const coldResolved = await coldHandlers.resolve(ctx, { optionId: legacyOptionId });
+    expect(coldResolved.uri).toBe("https://meteor.example.com/from-legacy");
+
+    const coldStream = await coldHandlers.stream(ctx, { optionId: legacyOptionId });
+    expect(coldStream.handle?.url).toBe("https://meteor.example.com/from-legacy");
+
+    // 2. Warm legacy cache entry fails with 410, forceRefresh returns library: true / infoHash: null
+    const { api: warmApi } = makeMockApi({
+      async http(input) {
+        if (input.url.includes("/api/v1/search")) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              success: true,
+              data: {
+                results: [
+                  {
+                    url: "https://meteor.example.com/library-rescued",
+                    filename,
+                    size: 1_450_000_000,
+                    cached: true,
+                    library: true,
+                    infoHash: null,
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (input.url === "https://meteor.example.com/legacy-stale") {
+          return { status: 410, body: "Gone" };
+        }
+        if (input.url === "https://meteor.example.com/library-rescued") {
+          return {
+            status: 200,
+            url: input.url,
+            handle: {
+              url: input.url,
+              mediaType: "video/x-matroska",
+              size: 1_450_000_000,
+              expiresAt: "2026-12-30T00:00:00Z",
+            },
+          };
+        }
+        return { status: 404, body: "" };
+      },
+    });
+    const config = parseConfig(ctx, { encoding: mockEncoding });
+    await rememberReleases(warmApi, listKeyOf(config, target), [
+      {
+        key: legacyKey,
+        expectedSize: 1_450_000_000,
+        candidates: [
+          {
+            url: "https://meteor.example.com/legacy-stale",
+            headers: {},
+            addon: "Meteor",
+            isHls: false,
+          },
+        ],
+        option: {
+          id: legacyOptionId,
+          name: filename,
+          kind: "direct",
+          uri: "https://meteor.example.com/legacy-stale",
+          files: [{ id: "0", name: filename, size: 1_450_000_000, itemIds: [] }],
+          facts: [],
+          availability: "ready",
+          eligible: true,
+          reasons: [],
+          confirmed: true,
+        },
+      },
+    ]);
+
+    const warmHandlers = createHandlers(warmApi);
+    const rescued = await warmHandlers.stream(ctx, { optionId: legacyOptionId });
+    expect(rescued.handle?.url).toBe("https://meteor.example.com/library-rescued");
+  });
+
+  test("does not falsely match a release with the same filename when size differs by more than 1 KiB", async () => {
+    const realNow = Date.now;
+    let now = 1_700_000_000_000;
+    Date.now = () => now;
+    try {
+      let searchCount = 0;
+      const filename = "Episode.01.1080p.mkv";
+
+      const { api } = makeMockApi({
+        async http(input) {
+          if (input.url.includes("/api/v1/search")) {
+            searchCount++;
+            return {
+              status: 200,
+              body: JSON.stringify({
+                success: true,
+                data: {
+                  results: [
+                    {
+                      url: `https://meteor.example.com/v${searchCount}`,
+                      filename,
+                      size: searchCount === 1 ? 1_450_000_000 : 1_450_002_048,
+                      cached: true,
+                      infoHash: null,
+                    },
+                  ],
+                },
+              }),
+            };
+          }
+          return { status: 404, body: "" };
+        },
+      });
+
+      const handlers = createHandlers(api);
+      const ctx = { config: { manifestUrl: MANIFEST_URL } };
+      const page = await handlers.find(ctx, { text: "anilist:195604:6" });
+
+      now += (CACHE_TTL_SECONDS + 1) * 1000;
+      await expect(handlers.resolve(ctx, { optionId: page.items[0].id })).rejects.toThrow(
+        /expired/i,
+      );
+      expect(searchCount).toBe(2);
+    } finally {
+      Date.now = realNow;
     }
   });
 });
