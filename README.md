@@ -1,14 +1,32 @@
 # caye-aiostreams
 
-AIOStreams acquisition plugin (`io.github.ohivan.aiostreams`) for [Caye](https://usecaye.com).
+Unofficial AIOStreams plugin (`io.github.ohivan.aiostreams`) for [Caye](https://usecaye.com).
 
-## Features
+Got tired of Caye's generic Stremio plugin mangling AIOStreams results, so I wrote a native one (well my clanker did). It uses the Search API directly for real filenames, Caye badges, SeaDex flags, and faster loads (~4s vs ~9s cold below). It also queries anime by season-specific AniList/MAL IDs so Season 2 doesn't pull Season 1 episodes, and handles stale links and random playback errors a bit better.
 
-- **One-field setup**: Paste your AIOStreams `manifest.json` URL (for example `https://<host>/stremio/<uuid>/<encrypted>/manifest.json`, including reverse-proxy subpaths and local/LAN HTTP instances). The plugin extracts Basic Auth credentials for `GET /api/v1/search` and falls back automatically to Stremio's `/stream/{type}/{id}.json` when the Search API is disabled.
-- **Anime season ID resolution**: Resolves season-specific AniList and MAL IDs (`anime/anilist:<id>:<ep>`, `anime/mal:<id>:<ep>`) before TMDB, TVDB, and IMDb so multi-season anime episodes do not collide with Season 1.
-- **Native Caye release picker metadata**: Preserves clean original filenames while populating native Caye badges for cached status, resolution, source (`BD`, `REMUX`, `WEB-DL`, `WEBRip`), video codec (`HEVC`, `AVC`, `AV1`), audio codec / dual-audio, multiple subtitles, seeders, file size, and SeaDex `best` flags.
-- **Deduplication with multi-proxy fallback**: Collapses duplicate releases across proxy addons into one entry while retaining alternate proxy URLs in `caye.cache`.
-- **Error-clip and stale-link recovery**: Detects StremThru static error MP4s (such as `download_failed.mp4`), tiny handles, and expired cached proxy links, retrying and failing over across alternate proxies or refreshing from AIOStreams before failing over to the next release.
+## Comparison
+
+![Built in Stremio plugin](docs/stremio-plugin.webp)
+*Built in Stremio plugin (~9s cold): stripped titles, also no codec/cached/SeaDex badges.*
+
+![caye-aiostreams](docs/aiostreams-plugin.webp)
+*`caye-aiostreams` (~4s cold, YES AFTER CACHE WIPE): real filenames, native badges, working SeaDex toggle.*
+
+## Install
+
+In Caye, go to **Plugins -> Repositories -> Add repository** and paste:
+
+```text
+ohivan/caye-aiostreams
+```
+
+Then install **AIOStreams** from Browse and paste your AIOStreams `manifest.json` URL in the connection settings. If your AIOStreams instance is on localhost, LAN, or Tailscale, enable **Reach devices on your local network** under the connection's permissions.
+
+![How to install caye-aiostreams](docs/install.webp)
+
+## Disclaimer
+
+I'm not one of the [AIOStreams](https://github.com/Viren070/AIOStreams) devs and this isn't an official plugin, just an unofficial third-party plugin that talks to your AIOStreams instance. If something breaks with it, open an issue here instead of bugging the AIOStreams team.
 
 ## Development
 

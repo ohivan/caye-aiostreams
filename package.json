@@ -2,7 +2,7 @@
   "name": "caye-aiostreams",
   "version": "0.1.1",
   "private": true,
-  "description": "AIOStreams acquisition plugin for Caye",
+  "description": "Unofficial AIOStreams plugin for Caye",
   "license": "MIT",
   "type": "module",
   "scripts": {
